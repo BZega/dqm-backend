@@ -1,0 +1,6 @@
+@DQM_HostAddress = http://localhost:5067
+
+GET {{DQM_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

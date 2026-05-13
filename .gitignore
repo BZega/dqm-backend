@@ -1,0 +1,82 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+
+# Visual Studio Code
+.vscode/
+
+# Rider
+.idea/
+*.sln.iml
+
+# Build outputs
+bin/
+obj/
+artifacts/
+publish/
+out/
+
+# NuGet
+*.nupkg
+packages/
+.nuget/
+
+# Test results / coverage
+TestResults/
+coverage/
+*.trx
+
+# Logs and databases
+*.log
+*.sql
+*.sqlite
+*.db
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Temporary files
+*.tmp
+*.temp
+
+# User-specific files
+*.user
+*.rsuser
+*.userprefs
+
+# Dotnet publish / tooling
+publish/
+wwwroot/dist/
+
+# IIS Express
+/.vs/Config/
+
+# Visual Studio indexing/cache files
+.vs/**/FileContentIndex/
+.vs/**/FileContentIndex/*
+
+# Ignore local environment files
+.env
+.env.local
+
+# Ignore compiled python packages (if present)
+__pycache__/
+*.pyc
+
+# Ignore JetBrains Rider caches
+.idea/
+
+# Ignore VS Code workspace storage
+.vscode/*workspaceStorage*/
+
+# Ignore other common generated files
+*.db-shm
+*.db-wal
+
+# End of file
