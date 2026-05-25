@@ -681,8 +681,9 @@ namespace DQM.Api.Business.Context
             }
 
             // Recursively decompose the target into breeding steps
+            var alreadyDecomposed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var decomposed = DecomposeMonster(
-                target, inventory, mode, [], steps, usedMonsters, missing);
+                target, inventory, mode, [], steps, usedMonsters, missing, alreadyDecomposed);
 
             result.Steps = steps;
             result.MonstersUsed = usedMonsters
@@ -711,71 +712,109 @@ namespace DQM.Api.Business.Context
         }
 
         /// <summary>
-        /// Validates a breeding plan by simulating execution in step order.
-        /// Uses the starting inventory counts (immutable) to properly report
-        /// startingAvailable. Simulates a mutable pool that consumes parents
-        /// and produces offspring at each step. Produced monsters can only be
-        /// used AFTER their producing step.
+        /// Validates a breeding plan by propagating demand through the step graph.
+        /// Steps are now deduplicated (each unique recipe appears once), so we
+        /// compute how many times each step must run based on downstream demand.
+        /// 
+        /// Algorithm:
+        /// 1. Process steps in reverse order (consumers before producers).
+        /// 2. Each step's run count = total demand for its offspring from later steps
+        ///    minus what's available from starting inventory (for that offspring).
+        /// 3. Each run of a step demands 1 of its base and 1 of its mate,
+        ///    which accumulates demand for those monsters.
+        /// 4. Leaf demands (not produced by any step) are sourced from starting inventory.
         /// </summary>
         private static (List<ResourceEntry> Summary, List<StepValidation> Steps, bool HasConflicts) ValidatePlan(
             List<BreedingPair> steps,
             Dictionary<string, int> startingCounts)
         {
-            // Simulation pool — starts as a copy of starting inventory
-            var simPool = new Dictionary<string, int>(startingCounts, StringComparer.OrdinalIgnoreCase);
+            // Map each monster to the step that produces it (last step wins if duplicates)
+            var producerStep = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < steps.Count; i++)
+                producerStep[steps[i].OffspringMonster] = i;
 
-            // Track per-monster accounting
+            // Demand tracking: how many of each monster are needed
+            var demand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var runCounts = new int[steps.Count];
+
+            // The final step's offspring (the target) has demand = 1
+            if (steps.Count > 0)
+                demand[steps[^1].OffspringMonster] = demand.GetValueOrDefault(steps[^1].OffspringMonster) + 1;
+
+            // Process steps in reverse topological order to propagate demand
+            for (int i = steps.Count - 1; i >= 0; i--)
+            {
+                var step = steps[i];
+                var offspringDemand = demand.GetValueOrDefault(step.OffspringMonster);
+
+                // How many can be satisfied from starting inventory?
+                var fromInventory = Math.Min(offspringDemand, startingCounts.GetValueOrDefault(step.OffspringMonster));
+                var runsNeeded = Math.Max(0, offspringDemand - fromInventory);
+
+                runCounts[i] = runsNeeded;
+
+                if (runsNeeded > 0)
+                {
+                    // Each run consumes 1 base + 1 mate
+                    demand[step.BaseMonster] = demand.GetValueOrDefault(step.BaseMonster) + runsNeeded;
+                    demand[step.MateMonster] = demand.GetValueOrDefault(step.MateMonster) + runsNeeded;
+                }
+            }
+
+            // Now simulate forward with run counts to build validation and resource summary
+            var simPool = new Dictionary<string, int>(startingCounts, StringComparer.OrdinalIgnoreCase);
             var consumed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var produced = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
             var stepValidations = new List<StepValidation>();
             bool hasConflicts = false;
 
             for (int i = 0; i < steps.Count; i++)
             {
                 var step = steps[i];
+                var runs = runCounts[i];
+
                 var sv = new StepValidation
                 {
                     StepIndex = i,
                     BaseMonster = step.BaseMonster,
                     MateMonster = step.MateMonster,
                     OffspringMonster = step.OffspringMonster,
+                    RunCount = runs,
                     IsExecutable = true
                 };
 
                 var messages = new List<string>();
 
-                // Try to consume base monster
-                if (simPool.TryGetValue(step.BaseMonster, out var baseCount) && baseCount > 0)
+                for (int r = 0; r < runs; r++)
                 {
-                    simPool[step.BaseMonster] = baseCount - 1;
+                    // Consume base
+                    if (simPool.TryGetValue(step.BaseMonster, out var bc) && bc > 0)
+                        simPool[step.BaseMonster] = bc - 1;
+                    else
+                    {
+                        sv.MissingBase = true;
+                        sv.IsExecutable = false;
+                        if (!messages.Any(m => m.Contains(step.BaseMonster)))
+                            messages.Add($"{step.BaseMonster} not available at step {i}");
+                    }
                     consumed[step.BaseMonster] = consumed.GetValueOrDefault(step.BaseMonster) + 1;
-                }
-                else
-                {
-                    sv.MissingBase = true;
-                    sv.IsExecutable = false;
-                    consumed[step.BaseMonster] = consumed.GetValueOrDefault(step.BaseMonster) + 1;
-                    messages.Add($"{step.BaseMonster} not available at step {i}");
-                }
 
-                // Try to consume mate monster
-                if (simPool.TryGetValue(step.MateMonster, out var mateCount) && mateCount > 0)
-                {
-                    simPool[step.MateMonster] = mateCount - 1;
+                    // Consume mate
+                    if (simPool.TryGetValue(step.MateMonster, out var mc) && mc > 0)
+                        simPool[step.MateMonster] = mc - 1;
+                    else
+                    {
+                        sv.MissingMate = true;
+                        sv.IsExecutable = false;
+                        if (!messages.Any(m => m.Contains(step.MateMonster)))
+                            messages.Add($"{step.MateMonster} not available at step {i}");
+                    }
                     consumed[step.MateMonster] = consumed.GetValueOrDefault(step.MateMonster) + 1;
-                }
-                else
-                {
-                    sv.MissingMate = true;
-                    sv.IsExecutable = false;
-                    consumed[step.MateMonster] = consumed.GetValueOrDefault(step.MateMonster) + 1;
-                    messages.Add($"{step.MateMonster} not available at step {i}");
-                }
 
-                // Produce offspring — available for subsequent steps
-                simPool[step.OffspringMonster] = simPool.GetValueOrDefault(step.OffspringMonster) + 1;
-                produced[step.OffspringMonster] = produced.GetValueOrDefault(step.OffspringMonster) + 1;
+                    // Produce offspring
+                    simPool[step.OffspringMonster] = simPool.GetValueOrDefault(step.OffspringMonster) + 1;
+                    produced[step.OffspringMonster] = produced.GetValueOrDefault(step.OffspringMonster) + 1;
+                }
 
                 if (!sv.IsExecutable)
                 {
@@ -786,7 +825,7 @@ namespace DQM.Api.Business.Context
                 stepValidations.Add(sv);
             }
 
-            // Build resource summary for all monsters involved
+            // Build resource summary
             var allMonsters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var k in consumed.Keys) allMonsters.Add(k);
             foreach (var k in produced.Keys) allMonsters.Add(k);
@@ -832,7 +871,8 @@ namespace DQM.Api.Business.Context
             HashSet<string> decomposing,
             List<BreedingPair> steps,
             HashSet<string> usedMonsters,
-            Dictionary<string, MissingSuggestion> missing)
+            Dictionary<string, MissingSuggestion> missing,
+            HashSet<string> alreadyDecomposed)
         {
             // Already available — consume from inventory
             if (inventory.Consume(monsterName))
@@ -840,6 +880,12 @@ namespace DQM.Api.Business.Context
                 usedMonsters.Add(monsterName);
                 return true;
             }
+
+            // If we already have steps to produce this monster, don't duplicate them.
+            // ValidatePlan will compute demand counts to determine how many times
+            // each step must run.
+            if (alreadyDecomposed.Contains(monsterName))
+                return true;
 
             // Cycle detection
             if (!decomposing.Add(monsterName))
@@ -890,13 +936,13 @@ namespace DQM.Api.Business.Context
                 // Resolve base monster — resolvedBase will be the concrete monster name
                 var baseResolved = ResolveIngredient(
                     recipe.BaseMonster, monsterName, recipe,
-                    inventory, mode, decomposing, steps, usedMonsters, missing,
+                    inventory, mode, decomposing, steps, usedMonsters, missing, alreadyDecomposed,
                     out var resolvedBase);
 
                 // Resolve mate monster — resolvedMate will be the concrete monster name
                 var mateResolved = ResolveIngredient(
                     recipe.MateMonster, monsterName, recipe,
-                    inventory, mode, decomposing, steps, usedMonsters, missing,
+                    inventory, mode, decomposing, steps, usedMonsters, missing, alreadyDecomposed,
                     out var resolvedMate);
 
                 if (baseResolved && mateResolved)
@@ -909,6 +955,7 @@ namespace DQM.Api.Business.Context
                         OffspringMonster = monsterName
                     });
                     inventory.Add(monsterName, isProduced: true);
+                    alreadyDecomposed.Add(monsterName);
                     decomposing.Remove(monsterName);
                     return true;
                 }
@@ -924,6 +971,7 @@ namespace DQM.Api.Business.Context
                         OffspringMonster = monsterName
                     });
                     inventory.Add(monsterName, isProduced: true);
+                    alreadyDecomposed.Add(monsterName);
                     decomposing.Remove(monsterName);
                     return true;
                 }
@@ -960,6 +1008,7 @@ namespace DQM.Api.Business.Context
             List<BreedingPair> steps,
             HashSet<string> usedMonsters,
             Dictionary<string, MissingSuggestion> missing,
+            HashSet<string> alreadyDecomposed,
             out string resolvedName)
         {
             resolvedName = ingredient;
@@ -992,8 +1041,16 @@ namespace DQM.Api.Business.Context
             }
 
             // Concrete monster — recursively decompose
-            return DecomposeMonster(
-                ingredient, inventory, mode, decomposing, steps, usedMonsters, missing);
+            var resolved = DecomposeMonster(
+                ingredient, inventory, mode, decomposing, steps, usedMonsters, missing, alreadyDecomposed);
+
+            // If decomposition produced the monster (added it to inventory),
+            // consume it now since it's being used as an ingredient for the parent recipe.
+            // This prevents sibling ingredient decompositions from stealing it.
+            if (resolved)
+                inventory.Consume(ingredient);
+
+            return resolved;
         }
 
         /// <summary>

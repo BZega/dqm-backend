@@ -90,6 +90,11 @@ namespace DQM.Api.Models.TeamPlanner
         public string BaseMonster { get; set; } = string.Empty;
         public string MateMonster { get; set; } = string.Empty;
         public string OffspringMonster { get; set; } = string.Empty;
+
+        /// <summary>
+        /// How many times this step must be performed to satisfy demand.
+        /// </summary>
+        public int RunCount { get; set; } = 1;
         public bool IsExecutable { get; set; }
         public bool MissingBase { get; set; }
         public bool MissingMate { get; set; }
